@@ -1,0 +1,194 @@
+# Optional ESP-NOW bridge package for any always-on ESP32 running ESPHome 2026.11+
+# (works alongside bluetooth_proxy on an ESP32-S3).
+#
+# Usage:
+#   1. Copy reterminal_espnow_proto.h next to your bridge YAML.
+#   2. Include this file as a package or merge the blocks below into your bridge YAML,
+#      replacing reterminal_mac with your reTerminal E1001's Wi-Fi STA MAC address.
+#   3. In reterminal-e1001.yaml, set sync_mode: espnow and espnow_bridge_mac to this
+#      bridge's Wi-Fi STA MAC address (note: on ESP32-S3, BLE MAC = Wi-Fi STA MAC + 2).
+#   4. Uncomment the two optional bridge actions in homeassistant/reterminal.yaml.
+
+substitutions:
+  reterminal_mac: "11:22:33:44:55:66"  # CHANGE: reTerminal E1001 Wi-Fi STA MAC
+
+esphome:
+  includes:
+    - reterminal_espnow_proto.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          memset(&rt_pkt, 0, sizeof(ReTerminalStatePacket));
+          rt_pkt.magic = ESPNOW_PROTO_MAGIC;
+          rt_pkt.version = ESPNOW_PROTO_VER;
+          rt_pkt.type = PKT_TYPE_STATE;
+          rt_pkt.outdoor_temp_x10 = NAN_I16;
+          rt_pkt.outdoor_hum = NAN_U8;
+          rt_pkt.indoor_upper_x10 = NAN_I16;
+          rt_pkt.indoor_lower_x10 = NAN_I16;
+          for (int i = 0; i < 5; i++) {
+            rt_pkt.daily[i].cond = NAN_U8;
+            rt_pkt.daily[i].hi = NAN_I8;
+            rt_pkt.daily[i].lo = NAN_I8;
+          }
+          for (int i = 0; i < 12; i++) {
+            rt_pkt.hourly[i].hour = NAN_U8;
+            rt_pkt.hourly[i].cond = NAN_U8;
+            rt_pkt.hourly[i].temp = NAN_I8;
+            rt_pkt.hourly[i].prec = NAN_U8;
+            rt_pkt.hourly[i].wind = NAN_U8;
+          }
+
+json:
+
+api:
+  actions:
+    - action: set_reterminal_state
+      variables:
+        payload: string
+        prevent_sleep: bool
+      then:
+        - lambda: |-
+            auto doc = parse_json(payload);
+            if (doc.isNull()) {
+              ESP_LOGW("reterminal", "state JSON did not parse");
+              return;
+            }
+            auto &pkt = rt_pkt;
+            pkt.magic = ESPNOW_PROTO_MAGIC;
+            pkt.version = ESPNOW_PROTO_VER;
+            pkt.type = PKT_TYPE_STATE;
+            pkt.flags = STATE_FLAG_VALID_DATA | (prevent_sleep ? STATE_FLAG_PREVENT_SLEEP : 0);
+            if (!doc["ts"].isNull()) pkt.epoch = doc["ts"].as<uint32_t>();
+            pkt.outdoor_temp_x10 = doc["ot"].isNull() ? NAN_I16 : encode_x10(doc["ot"].as<float>());
+            pkt.outdoor_hum = doc["oh"].isNull() ? NAN_U8 : encode_u8(doc["oh"].as<float>());
+            pkt.indoor_upper_x10 = doc["iu"].isNull() ? NAN_I16 : encode_x10(doc["iu"].as<float>());
+            pkt.indoor_lower_x10 = doc["il"].isNull() ? NAN_I16 : encode_x10(doc["il"].as<float>());
+            if (doc["d"].is<JsonArrayConst>()) {
+              for (int i = 0; i < 5; i++) {
+                memset(pkt.daily[i].day, 0, sizeof(pkt.daily[i].day));
+                pkt.daily[i].cond = NAN_U8;
+                pkt.daily[i].hi = NAN_I8;
+                pkt.daily[i].lo = NAN_I8;
+              }
+              int i = 0;
+              for (JsonObjectConst o : doc["d"].as<JsonArrayConst>()) {
+                if (i >= 5) break;
+                const char *day = o["d"].isNull() ? "" : o["d"].as<const char *>();
+                strncpy(pkt.daily[i].day, day, sizeof(pkt.daily[i].day) - 1);
+                pkt.daily[i].day[sizeof(pkt.daily[i].day) - 1] = '\0';
+                pkt.daily[i].cond = o["c"].isNull() ? NAN_U8 : proto_cond_code(o["c"].as<const char *>());
+                pkt.daily[i].hi = o["h"].isNull() ? NAN_I8 : encode_i8(o["h"].as<float>());
+                pkt.daily[i].lo = o["l"].isNull() ? NAN_I8 : encode_i8(o["l"].as<float>());
+                i++;
+              }
+            }
+            if (doc["h"].is<JsonArrayConst>()) {
+              for (int i = 0; i < 12; i++) {
+                pkt.hourly[i].hour = NAN_U8;
+                pkt.hourly[i].cond = NAN_U8;
+                pkt.hourly[i].temp = NAN_I8;
+                pkt.hourly[i].prec = NAN_U8;
+                pkt.hourly[i].wind = NAN_U8;
+              }
+              int i = 0;
+              for (JsonObjectConst o : doc["h"].as<JsonArrayConst>()) {
+                if (i >= 12) break;
+                const char *t = o["t"].isNull() ? "" : o["t"].as<const char *>();
+                int hh = -1;
+                if (t[0] >= '0' && t[0] <= '2' && t[1] >= '0' && t[1] <= '9') {
+                  hh = (t[0] - '0') * 10 + (t[1] - '0');
+                }
+                pkt.hourly[i].hour = (hh >= 0 && hh <= 23) ? static_cast<uint8_t>(hh) : NAN_U8;
+                pkt.hourly[i].cond = o["c"].isNull() ? NAN_U8 : proto_cond_code(o["c"].as<const char *>());
+                pkt.hourly[i].temp = o["p"].isNull() ? NAN_I8 : encode_i8(o["p"].as<float>());
+                pkt.hourly[i].prec = o["r"].isNull() ? NAN_U8 : encode_u8(o["r"].as<float>());
+                pkt.hourly[i].wind = o["w"].isNull() ? NAN_U8 : encode_u8(o["w"].as<float>());
+                i++;
+              }
+            }
+    - action: set_reterminal_prevent_sleep
+      variables:
+        prevent_sleep: bool
+      then:
+        - lambda: |-
+            if (prevent_sleep) {
+              rt_pkt.flags |= STATE_FLAG_PREVENT_SLEEP;
+            } else {
+              rt_pkt.flags &= ~STATE_FLAG_PREVENT_SLEEP;
+            }
+
+globals:
+  - id: rt_rx_rssi
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: rt_room_temp
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_room_hum
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_batt_pct
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_batt_v
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_chip_temp
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_sync_s
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  - id: rt_clock_s
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+
+espnow:
+  id: espnow_bus
+  peers:
+    - ${reterminal_mac}
+  on_receive:
+    address: ${reterminal_mac}
+    then:
+      - lambda: |-
+          if (size < sizeof(ReTerminalPollPacket)) return;
+          const auto *poll = reinterpret_cast<const ReTerminalPollPacket *>(data);
+          if (poll->magic != ESPNOW_PROTO_MAGIC || poll->version != ESPNOW_PROTO_VER || poll->type != PKT_TYPE_POLL) {
+            return;
+          }
+          id(espnow_bus).send(info.src_addr, reinterpret_cast<const uint8_t *>(&rt_pkt), sizeof(ReTerminalStatePacket));
+          const int rssi = info.rx_ctrl != nullptr ? info.rx_ctrl->rssi : 0;
+          ESP_LOGI("reterminal", "Poll RX (rssi=%d dBm, ch=%u) -> replied %u B (valid=%d hold=%d)",
+                   rssi, (unsigned) id(espnow_bus).get_wifi_channel(),
+                   (unsigned) sizeof(ReTerminalStatePacket),
+                   (rt_pkt.flags & STATE_FLAG_VALID_DATA) ? 1 : 0,
+                   (rt_pkt.flags & STATE_FLAG_PREVENT_SLEEP) ? 1 : 0);
+          id(rt_rx_rssi) = rssi;
+          id(rt_room_temp) = decode_x10(poll->room_temp_x10);
+          id(rt_room_hum) = decode_u8(poll->room_hum);
+          id(rt_batt_pct) = decode_u8(poll->battery_pct);
+          id(rt_batt_v) = poll->battery_mv > 0 ? poll->battery_mv / 1000.0f : NAN;
+          id(rt_chip_temp) = decode_x10(poll->chip_temp_x10);
+          id(rt_sync_s) = poll->last_sync_ms > 0 ? poll->last_sync_ms / 1000.0f : NAN;
+          id(rt_clock_s) = poll->last_clock_ms > 0 ? poll->last_clock_ms / 1000.0f : NAN;
+      - homeassistant.event:
+          event: esphome.reterminal_telemetry
+          data:
+            room_temperature: !lambda 'return std::isnan(id(rt_room_temp)) ? "" : str_sprintf("%.1f", id(rt_room_temp));'
+            room_humidity: !lambda 'return std::isnan(id(rt_room_hum)) ? "" : str_sprintf("%.0f", id(rt_room_hum));'
+            battery_level: !lambda 'return std::isnan(id(rt_batt_pct)) ? "" : str_sprintf("%.0f", id(rt_batt_pct));'
+            battery_voltage: !lambda 'return std::isnan(id(rt_batt_v)) ? "" : str_sprintf("%.2f", id(rt_batt_v));'
+            chip_temperature: !lambda 'return std::isnan(id(rt_chip_temp)) ? "" : str_sprintf("%.1f", id(rt_chip_temp));'
+            wifi_signal: !lambda 'return str_sprintf("%d", id(rt_rx_rssi));'
+            last_wake_duration: !lambda 'return std::isnan(id(rt_sync_s)) ? "" : str_sprintf("%.2f", id(rt_sync_s));'
+            last_clock_wake_duration: !lambda 'return std::isnan(id(rt_clock_s)) ? "" : str_sprintf("%.2f", id(rt_clock_s));'

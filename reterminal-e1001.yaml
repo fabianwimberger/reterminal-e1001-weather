@@ -1,48 +1,82 @@
 substitutions:
   name: reterminal-e1001
   friendly_name: reTerminal E1001
-  # MQTT topic prefix; must match the Home Assistant automations
+  # MQTT topic prefix; must match homeassistant/reterminal.yaml
   topic: home/reterminal
-  sntp_server: pool.ntp.org
+  # Sync transport:
+  #   "wifi"   - direct Wi-Fi + MQTT (no bridge hardware needed)
+  #   "espnow" - ~77 ms ESP-NOW burst via an always-on ESP32 bridge (Wi-Fi kept for OTA/fallback)
+  sync_mode: wifi
+  # Wi-Fi STA MAC address of the ESP-NOW bridge (only used when sync_mode: espnow)
+  espnow_bridge_mac: "AA:BB:CC:DD:EE:FF"
+  # Sync cadence in minutes (15 = 96 syncs/day)
+  sync_interval_min: "15"
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  includes:
+    - reterminal_espnow_proto.h
+    - reterminal_rtc.h
   on_boot:
     priority: -10
     then:
       # Seed the system clock from the on-board RTC before anything reads time,
-      # so the draw never waits for sntp and every wake has a valid clock.
+      # so the draw never waits for network time and every wake has a valid clock.
       - pcf8563.read_time: rtc_time
-      - output.turn_on: bsp_battery_enable
-      - delay: 10ms
-      - component.update: battery_voltage
-      - output.turn_off: bsp_battery_enable
-      # wake cadence: every wake ticks the clock; every 10th wake (10 min) pulls
-      # fresh data over wifi/mqtt. A wake also forces a sync regardless of the
-      # counter if we don't have valid data yet - otherwise a fresh flash sits
-      # on NaN/blank fields until the counter happens to align.
+      # wake cadence, taken from the clock since every wake lands on a minute
+      # boundary: every wake ticks the clock; :00/:10/:20/... pull fresh data
+      # over wifi/mqtt. A wake also forces a sync if we don't have valid data
+      # yet (or the clock is invalid) - otherwise a fresh flash sits on
+      # NaN/blank fields until the next 10-minute mark.
       - lambda: |-
-          id(wake_count) += 1;
-          // decided once, up front - outdoor_temp mutates mid-boot once a forced
-          // sync succeeds, so re-deriving this later would silently flip it
-          id(is_sync_wake) = (id(wake_count) % 10 == 0) || std::isnan(id(outdoor_temp)) || id(force_ota_sync);
+          rtc_state_init();
+          // decided once, up front - rtc_state.valid mutates mid-boot once a
+          // forced sync succeeds and an RTC write may shift the clock
+          auto now = id(rtc_time).now();
+          id(is_sync_wake) = !now.is_valid() || now.minute % ${sync_interval_min} == 0 || !rtc_state.valid || id(force_ota_sync);
+          if (!now.is_valid()) {
+            id(refresh_mode) = 1;
+          } else if (now.minute == 0 && now.hour % 6 == 0) {
+            id(refresh_mode) = 2;
+          } else if ((now.minute == 0 && now.hour % 2 == 0) || (now.minute == 1 && now.hour % 6 == 0)) {
+            id(refresh_mode) = 1;
+          } else {
+            id(refresh_mode) = 0;
+          }
+          if (strcmp("${sync_mode}", "espnow") != 0) {
+            id(use_wifi_sync) = true;
+          }
           if (id(force_ota_sync)) {
             id(force_ota_sync) = false;
-            ESP_LOGI("wake", "post-OTA boot - forcing sync wake");
+            id(use_wifi_sync) = true;
+            ESP_LOGI("wake", "post-OTA boot - forcing Wi-Fi sync wake");
           }
-          ESP_LOGI("wake", "wake #%u  sync=%d", id(wake_count), (int) id(is_sync_wake));
+          ESP_LOGI("wake", "sync=%d refresh=%u", (int) id(is_sync_wake), id(refresh_mode));
       - if:
           condition:
             lambda: 'return id(is_sync_wake);'
           then:
-            # these three are MQTT-only diagnostics (not drawn on screen) and
-            # can't publish without a connection anyway, so skip the I2C/sensor
-            # reads entirely on the networkless 1-minute wakes
-            - component.update: sht40_sensor
+            # Read battery ADC only on sync wakes (saves divider pulse + 10ms on
+            # 1,296 clock wakes/day); cached in RTC RAM for clock-only draws.
+            - output.turn_on: bsp_battery_enable
+            - delay: 10ms
+            - component.update: battery_voltage
+            - output.turn_off: bsp_battery_enable
+            # MQTT-only diagnostics (not drawn on screen) - skip on networkless
+            # 1-minute wakes.
             - component.update: chip_temperature
             - component.update: last_run_duration
-            - wifi.enable
+            - component.update: last_clock_run_duration
+            - if:
+                condition:
+                  lambda: 'return id(use_wifi_sync);'
+                then:
+                  - wifi.enable
+                  - delay: 20s
+                  - script.execute: draw_and_sleep
+                else:
+                  - script.execute: espnow_sync
           else:
             - script.execute: draw_and_sleep
 
@@ -60,16 +94,20 @@ external_components:
 
 esp32:
   board: esp32-s3-devkitc-1
+  cpu_frequency: 80MHZ
+  flash_mode: qio
   framework:
     type: esp-idf
+    sdkconfig_options:
+      CONFIG_BOOTLOADER_LOG_LEVEL_NONE: "y"
+      CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP: "y"
 
 logger:
   # ESP32-S3 defaults to USB_SERIAL_JTAG, which collides with the I2C pins
   # (GPIO19/20) and never reaches the CH340; this board logs over UART0.
   hardware_uart: UART0
-  # Match ESPHome's boot log threshold while keeping runtime output at ERROR.
-  level: WARN
-  initial_level: ERROR
+  level: ERROR
+  boot_log_level: ERROR
 
 json:
 
@@ -87,6 +125,8 @@ mqtt:
   broker: !secret mqtt_broker
   username: !secret mqtt_username
   password: !secret mqtt_password
+  # Set to false after Home Assistant has discovered the entities once, to avoid
+  # re-publishing discovery payloads on every sync wake.
   discovery: true
   birth_message:
   will_message:
@@ -112,29 +152,16 @@ wifi:
   on_connect:
     then:
       - mqtt.enable
-  output_power: 15dBm
+  output_power: 11dBm
 
 time:
   # On-board NXP PCF8563 (I2C 0x51). Read once at boot in on_boot so the system
-  # clock is valid on every wake without waiting for the network; sntp corrects
-  # it and writes it back when it syncs on the 6-hourly wake.
+  # clock is valid on every wake without waiting for the network; updated from
+  # Home Assistant's Unix timestamp in the MQTT state payload every 6 hours.
   - platform: pcf8563
     id: rtc_time
     address: 0x51
     update_interval: never
-  - platform: sntp
-    id: sntp_time
-    servers:
-      - ${sntp_server}
-    update_interval: 1h
-    on_time_sync:
-      then:
-        - lambda: 'id(sntp_synced) = true;'
-        - if:
-            condition:
-              lambda: 'return id(wake_count) % 360 == 0;'
-            then:
-              - pcf8563.write_time: rtc_time
 
 i2c:
   sda: GPIO19
@@ -152,12 +179,6 @@ color:
     hex: '000000'
 
 globals:
-  # persists across every deep-sleep reboot (RestoringGlobalsComponent, NVS-backed)
-  - id: wake_count
-    type: uint32_t
-    restore_value: yes
-    initial_value: '0'
-
   # set right before the post-OTA reboot, consumed once by the next on_boot -
   # forces that boot to be a sync wake so the device stays on wifi/mqtt long
   # enough to confirm the update (or take another one) instead of going
@@ -167,102 +188,99 @@ globals:
     restore_value: yes
     initial_value: 'false'
 
-  # decided once per boot in on_boot, reused everywhere else in that boot - not
-  # persisted, and must not be re-derived later since outdoor_temp mutates once
-  # a forced sync succeeds
+  # decided once per boot in on_boot, reused everywhere else in that boot
   - id: is_sync_wake
     type: bool
     restore_value: no
     initial_value: 'false'
 
-  # Set by the sntp on_time_sync trigger. The system clock is already valid from
-  # the RTC, so this is the only way to tell whether sntp itself has synced; the
-  # 6-hourly wake waits on it (bounded) to let the RTC be corrected.
-  - id: sntp_synced
+  # 0 = partial, 1 = fast full, 2 = plain full (6-hourly); decided in on_boot
+  - id: refresh_mode
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: state_ok
     type: bool
     restore_value: no
     initial_value: 'false'
 
-  # Condition strings can't survive a restore_value round-trip (std::string isn't
-  # trivially copyable), so daily/hourly weather condition is kept as a small
-  # numeric code instead - see cond_code()/icon_for() below. Day/time labels use
-  # fixed-size char buffers for the same reason.
-  - id: d_day
-    type: std::array<std::array<char, 5>, 5>
-    restore_value: yes
-  - id: d_cond
-    type: std::array<uint8_t, 5>
-    restore_value: yes
-  - id: d_hi
-    type: std::array<float, 5>
-    restore_value: yes
-  - id: d_lo
-    type: std::array<float, 5>
-    restore_value: yes
-
-  - id: h_time
-    type: std::array<std::array<char, 6>, 12>
-    restore_value: yes
-  - id: h_cond
-    type: std::array<uint8_t, 12>
-    restore_value: yes
-  - id: h_temp
-    type: std::array<float, 12>
-    restore_value: yes
-  - id: h_prec
-    type: std::array<float, 12>
-    restore_value: yes
-  - id: h_wind
-    type: std::array<float, 12>
-    restore_value: yes
-
-  # last sync's readings, held across the networkless 1-minute clock-only wakes
-  - id: outdoor_temp
-    type: float
-    restore_value: yes
-    initial_value: 'NAN'
-  - id: outdoor_hum
-    type: float
-    restore_value: yes
-    initial_value: 'NAN'
-  - id: indoor_upper_temp
-    type: float
-    restore_value: yes
-    initial_value: 'NAN'
-  - id: indoor_lower_temp
-    type: float
-    restore_value: yes
-    initial_value: 'NAN'
-  - id: wifi_quality_pct
-    type: float
-    restore_value: yes
-    initial_value: 'NAN'
-
-  - id: date_str
-    type: std::string
-    restore_value: yes
-  - id: last_update_str
-    type: std::string
-    restore_value: yes
-
-  - id: daily_ok
+  - id: espnow_ok
     type: bool
     restore_value: no
     initial_value: 'false'
-  - id: hourly_ok
+
+  - id: espnow_hold
     type: bool
     restore_value: no
     initial_value: 'false'
+
+  - id: use_wifi_sync
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: scan_ch
+    type: uint8_t
+    restore_value: no
+    initial_value: '1'
+
   - id: painted
     type: bool
     restore_value: no
     initial_value: 'false'
 
-  # Written before sleeping and reported on the next wake
-  - id: last_run_ms
-    type: uint32_t
-    restore_value: yes
-    initial_value: '0'
+espnow:
+  id: espnow_bus
+  enable_on_boot: false
+  peers:
+    - ${espnow_bridge_mac}
+  on_receive:
+    address: ${espnow_bridge_mac}
+    then:
+      - lambda: |-
+          if (size < sizeof(ReTerminalStatePacket)) return;
+          const auto *pkt = reinterpret_cast<const ReTerminalStatePacket *>(data);
+          if (pkt->magic != ESPNOW_PROTO_MAGIC || pkt->version != ESPNOW_PROTO_VER || pkt->type != PKT_TYPE_STATE) {
+            return;
+          }
+          const int rssi = info.rx_ctrl != nullptr ? info.rx_ctrl->rssi : -60;
+          rtc_state.last_rssi = static_cast<int8_t>(rssi);
+          float q = (rssi >= -30) ? 100.0f : (rssi <= -100) ? 0.0f : (rssi + 100) * (100.0f / 70.0f);
+          rtc_state.wifi_quality_pct = q;
+          id(espnow_hold) = (pkt->flags & STATE_FLAG_PREVENT_SLEEP) != 0;
+
+          if (pkt->flags & STATE_FLAG_VALID_DATA) {
+            rtc_state.outdoor_temp = decode_x10(pkt->outdoor_temp_x10);
+            rtc_state.outdoor_hum = decode_u8(pkt->outdoor_hum);
+            rtc_state.indoor_upper_temp = decode_x10(pkt->indoor_upper_x10);
+            rtc_state.indoor_lower_temp = decode_x10(pkt->indoor_lower_x10);
+            for (int i = 0; i < 5; i++) {
+              strncpy(rtc_state.d_day[i], pkt->daily[i].day, sizeof(rtc_state.d_day[i]) - 1);
+              rtc_state.d_day[i][sizeof(rtc_state.d_day[i]) - 1] = '\0';
+              rtc_state.d_cond[i] = pkt->daily[i].cond;
+              rtc_state.d_hi[i] = decode_i8(pkt->daily[i].hi);
+              rtc_state.d_lo[i] = decode_i8(pkt->daily[i].lo);
+            }
+            for (int i = 0; i < 12; i++) {
+              if (pkt->hourly[i].hour <= 23) {
+                snprintf(rtc_state.h_time[i], sizeof(rtc_state.h_time[i]), "%02u:00", pkt->hourly[i].hour);
+              } else {
+                rtc_state.h_time[i][0] = '\0';
+              }
+              rtc_state.h_cond[i] = pkt->hourly[i].cond;
+              rtc_state.h_temp[i] = decode_i8(pkt->hourly[i].temp);
+              rtc_state.h_prec[i] = decode_u8(pkt->hourly[i].prec);
+              rtc_state.h_wind[i] = decode_u8(pkt->hourly[i].wind);
+            }
+            if (pkt->epoch > 1700000000 && (id(refresh_mode) == 2 || !id(rtc_time).now().is_valid())) {
+              struct timeval tv = { .tv_sec = static_cast<time_t>(pkt->epoch), .tv_usec = 0 };
+              settimeofday(&tv, nullptr);
+              id(rtc_time).write_time();
+            }
+            rtc_state.valid = true;
+          }
+          id(espnow_ok) = true;
 
 font:
   - file: "gfonts://Inter@700"
@@ -361,120 +379,76 @@ spi:
 
 text_sensor:
   - platform: mqtt_subscribe
-    id: daily_json
-    topic: ${topic}/daily_forecast
+    id: state_json
+    topic: ${topic}/state
     internal: true
     state_topic: null
     on_value:
       then:
         - lambda: |-
-            for (int i = 0; i < 5; i++) {
-              id(d_day)[i][0] = '\0';
-              id(d_cond)[i] = 255;
-              id(d_hi)[i] = NAN;
-              id(d_lo)[i] = NAN;
-            }
-            id(daily_ok) = false;
-
             auto doc = parse_json(x);
             if (doc.isNull()) {
-              ESP_LOGW("forecast", "daily payload did not parse: %s", x.c_str());
+              ESP_LOGW("state", "state payload did not parse");
               return;
             }
+            if (!doc["ot"].isNull()) rtc_state.outdoor_temp = doc["ot"].as<float>();
+            if (!doc["oh"].isNull()) rtc_state.outdoor_hum = doc["oh"].as<float>();
+            if (!doc["iu"].isNull()) rtc_state.indoor_upper_temp = doc["iu"].as<float>();
+            if (!doc["il"].isNull()) rtc_state.indoor_lower_temp = doc["il"].as<float>();
 
-            // keep in sync with icon_for() in the display lambda
-            auto cond_code = [](const char *c) -> uint8_t {
-              std::string s(c);
-              if (s == "sunny") return 0;
-              if (s == "partlycloudy") return 1;
-              if (s == "cloudy") return 2;
-              if (s == "rainy") return 3;
-              if (s == "snowy") return 4;
-              if (s == "pouring") return 5;
-              if (s == "lightning") return 6;
-              if (s == "clear-night") return 7;
-              if (s == "night-partlycloudy") return 8;
-              if (s == "fog") return 9;
-              if (s == "hail") return 10;
-              if (s == "lightning-rainy") return 11;
-              if (s == "snowy-rainy") return 12;
-              if (s == "windy") return 13;
-              if (s == "windy-variant") return 14;
-              return 255;
-            };
-
-            int i = 0;
-            for (JsonObjectConst o : doc.as<JsonArrayConst>()) {
-              if (i >= 5) break;
-              const char *day = o["d"].isNull() ? "" : o["d"].as<const char *>();
-              strncpy(id(d_day)[i].data(), day, id(d_day)[i].size() - 1);
-              id(d_day)[i][id(d_day)[i].size() - 1] = '\0';
-              id(d_cond)[i] = o["c"].isNull() ? 255 : cond_code(o["c"].as<const char *>());
-              id(d_hi)[i] = o["h"].isNull() ? NAN : o["h"].as<float>();
-              id(d_lo)[i] = o["l"].isNull() ? NAN : o["l"].as<float>();
-              i++;
-            }
-            id(daily_ok) = (i == 5);
-            ESP_LOGI("forecast", "parsed %d daily entries", i);
-
-  - platform: mqtt_subscribe
-    id: hourly_json
-    topic: ${topic}/hourly_forecast
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: |-
-            for (int i = 0; i < 12; i++) {
-              id(h_time)[i][0] = '\0';
-              id(h_cond)[i] = 255;
-              id(h_temp)[i] = NAN;
-              id(h_prec)[i] = NAN;
-              id(h_wind)[i] = NAN;
-            }
-            id(hourly_ok) = false;
-
-            auto doc = parse_json(x);
-            if (doc.isNull()) {
-              ESP_LOGW("forecast", "hourly payload did not parse: %s", x.c_str());
-              return;
+            if (doc["d"].is<JsonArrayConst>()) {
+              for (int i = 0; i < 5; i++) {
+                rtc_state.d_day[i][0] = '\0';
+                rtc_state.d_cond[i] = 255;
+                rtc_state.d_hi[i] = NAN;
+                rtc_state.d_lo[i] = NAN;
+              }
+              int i = 0;
+              for (JsonObjectConst o : doc["d"].as<JsonArrayConst>()) {
+                if (i >= 5) break;
+                const char *day = o["d"].isNull() ? "" : o["d"].as<const char *>();
+                strncpy(rtc_state.d_day[i], day, sizeof(rtc_state.d_day[i]) - 1);
+                rtc_state.d_day[i][sizeof(rtc_state.d_day[i]) - 1] = '\0';
+                rtc_state.d_cond[i] = o["c"].isNull() ? 255 : reterminal_cond_code(o["c"].as<const char *>());
+                rtc_state.d_hi[i] = o["h"].isNull() ? NAN : o["h"].as<float>();
+                rtc_state.d_lo[i] = o["l"].isNull() ? NAN : o["l"].as<float>();
+                i++;
+              }
             }
 
-            // keep in sync with icon_for() in the display lambda
-            auto cond_code = [](const char *c) -> uint8_t {
-              std::string s(c);
-              if (s == "sunny") return 0;
-              if (s == "partlycloudy") return 1;
-              if (s == "cloudy") return 2;
-              if (s == "rainy") return 3;
-              if (s == "snowy") return 4;
-              if (s == "pouring") return 5;
-              if (s == "lightning") return 6;
-              if (s == "clear-night") return 7;
-              if (s == "night-partlycloudy") return 8;
-              if (s == "fog") return 9;
-              if (s == "hail") return 10;
-              if (s == "lightning-rainy") return 11;
-              if (s == "snowy-rainy") return 12;
-              if (s == "windy") return 13;
-              if (s == "windy-variant") return 14;
-              return 255;
-            };
-
-            int i = 0;
-            for (JsonObjectConst o : doc.as<JsonArrayConst>()) {
-              if (i >= 12) break;
-              const char *t = o["t"].isNull() ? "" : o["t"].as<const char *>();
-              strncpy(id(h_time)[i].data(), t, id(h_time)[i].size() - 1);
-              id(h_time)[i][id(h_time)[i].size() - 1] = '\0';
-              id(h_cond)[i] = o["c"].isNull() ? 255 : cond_code(o["c"].as<const char *>());
-              id(h_temp)[i] = o["p"].isNull() ? NAN : o["p"].as<float>();
-              id(h_prec)[i] = o["r"].isNull() ? NAN : o["r"].as<float>();
-              id(h_wind)[i] = o["w"].isNull() ? NAN : o["w"].as<float>();
-              i++;
+            if (doc["h"].is<JsonArrayConst>()) {
+              for (int i = 0; i < 12; i++) {
+                rtc_state.h_time[i][0] = '\0';
+                rtc_state.h_cond[i] = 255;
+                rtc_state.h_temp[i] = NAN;
+                rtc_state.h_prec[i] = NAN;
+                rtc_state.h_wind[i] = NAN;
+              }
+              int i = 0;
+              for (JsonObjectConst o : doc["h"].as<JsonArrayConst>()) {
+                if (i >= 12) break;
+                const char *t = o["t"].isNull() ? "" : o["t"].as<const char *>();
+                strncpy(rtc_state.h_time[i], t, sizeof(rtc_state.h_time[i]) - 1);
+                rtc_state.h_time[i][sizeof(rtc_state.h_time[i]) - 1] = '\0';
+                rtc_state.h_cond[i] = o["c"].isNull() ? 255 : reterminal_cond_code(o["c"].as<const char *>());
+                rtc_state.h_temp[i] = o["p"].isNull() ? NAN : o["p"].as<float>();
+                rtc_state.h_prec[i] = o["r"].isNull() ? NAN : o["r"].as<float>();
+                rtc_state.h_wind[i] = o["w"].isNull() ? NAN : o["w"].as<float>();
+                i++;
+              }
             }
-            id(hourly_ok) = (i == 12);
-            ESP_LOGI("forecast", "parsed %d hourly entries", i);
+
+            if (!doc["ts"].isNull()) {
+              int64_t ts = doc["ts"].as<int64_t>();
+              if (ts > 1700000000 && (id(refresh_mode) == 2 || !id(rtc_time).now().is_valid())) {
+                struct timeval tv = { .tv_sec = static_cast<time_t>(ts), .tv_usec = 0 };
+                settimeofday(&tv, nullptr);
+                id(rtc_time).write_time();
+              }
+            }
+
+            rtc_state.valid = true;
+            id(state_ok) = true;
 
   - platform: mqtt_subscribe
     id: prevent_sleep
@@ -490,49 +464,12 @@ text_sensor:
               id(deep_sleep_1).allow_deep_sleep();
             }
 
-  - platform: mqtt_subscribe
-    id: date_str_id
-    topic: ${topic}/date
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(date_str) = x;'
-
-  - platform: mqtt_subscribe
-    id: last_update_str_id
-    topic: ${topic}/last_update
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(last_update_str) = x;'
-
 sensor:
-  - platform: sht4x
-    id: sht40_sensor
-    address: 0x44
-    temperature:
-      name: "ReTerminal Room Temperature"
-      id: sht4x_temp
-      accuracy_decimals: 1
-      internal: true
-      state_topic: ${topic}/status/room_temperature
-      retain: true
-    humidity:
-      name: "ReTerminal Room Humidity"
-      id: sht4x_hum
-      accuracy_decimals: 0
-      internal: true
-      state_topic: ${topic}/status/room_humidity
-      retain: true
-    update_interval: never
-
   - platform: template
     name: "Last Wake Duration"
     id: last_run_duration
     unit_of_measurement: s
-    accuracy_decimals: 1
+    accuracy_decimals: 2
     device_class: duration
     state_class: measurement
     icon: mdi:timer-outline
@@ -541,9 +478,26 @@ sensor:
     state_topic: ${topic}/status/last_wake_duration
     retain: true
     lambda: |-
-      if (id(last_run_ms) == 0)
+      if (rtc_state.last_sync_ms == 0)
         return {};
-      return id(last_run_ms) / 1000.0f;
+      return rtc_state.last_sync_ms / 1000.0f;
+
+  - platform: template
+    name: "Last Clock Wake Duration"
+    id: last_clock_run_duration
+    unit_of_measurement: s
+    accuracy_decimals: 2
+    device_class: duration
+    state_class: measurement
+    icon: mdi:timer-outline
+    update_interval: never
+    internal: true
+    state_topic: ${topic}/status/last_clock_wake_duration
+    retain: true
+    lambda: |-
+      if (rtc_state.last_clock_ms == 0)
+        return {};
+      return rtc_state.last_clock_ms / 1000.0f;
 
   - platform: adc
     pin: GPIO1
@@ -591,6 +545,9 @@ sensor:
       - clamp:
           min_value: 0
           max_value: 100
+    on_value:
+      then:
+        - lambda: 'rtc_state.battery_pct = x;'
 
   - platform: wifi_signal
     name: "Signal WiFi ReTerminal"
@@ -628,43 +585,88 @@ sensor:
           min_value: 0
           max_value: 100
 
-  - platform: mqtt_subscribe
-    id: outdoor_temperature_id
-    topic: ${topic}/outdoor_temperature
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(outdoor_temp) = x;'
-
-  - platform: mqtt_subscribe
-    id: outdoor_humidity_id
-    topic: ${topic}/outdoor_humidity
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(outdoor_hum) = x;'
-
-  - platform: mqtt_subscribe
-    id: indoor_upper_temperature_id
-    topic: ${topic}/indoor_upper
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(indoor_upper_temp) = x;'
-
-  - platform: mqtt_subscribe
-    id: indoor_lower_temperature_id
-    topic: ${topic}/indoor_lower
-    internal: true
-    state_topic: null
-    on_value:
-      then:
-        - lambda: 'id(indoor_lower_temp) = x;'
-
 script:
+  - id: send_espnow_poll
+    mode: single
+    then:
+      - lambda: |-
+          uint8_t bridge_mac[6] = {};
+          sscanf("${espnow_bridge_mac}", "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+                 &bridge_mac[0], &bridge_mac[1], &bridge_mac[2],
+                 &bridge_mac[3], &bridge_mac[4], &bridge_mac[5]);
+          ReTerminalPollPacket poll{};
+          poll.magic = ESPNOW_PROTO_MAGIC;
+          poll.version = ESPNOW_PROTO_VER;
+          poll.type = PKT_TYPE_POLL;
+          poll.flags = 0;
+          poll.room_temp_x10 = NAN_I16;
+          poll.room_hum = NAN_U8;
+          poll.battery_pct = encode_u8(rtc_state.battery_pct);
+          poll.battery_mv = std::isnan(id(battery_voltage).state) ? 0 : static_cast<uint16_t>(lroundf(id(battery_voltage).state * 1000.0f));
+          poll.chip_temp_x10 = encode_x10(id(chip_temperature).state);
+          poll.last_sync_ms = rtc_state.last_sync_ms > 65535 ? 65535 : static_cast<uint16_t>(rtc_state.last_sync_ms);
+          poll.last_clock_ms = rtc_state.last_clock_ms > 65535 ? 65535 : static_cast<uint16_t>(rtc_state.last_clock_ms);
+          poll.last_rssi = rtc_state.last_rssi;
+          id(espnow_bus).send(bridge_mac, reinterpret_cast<const uint8_t *>(&poll), sizeof(poll));
+
+  - id: espnow_sync
+    mode: single
+    then:
+      - lambda: |-
+          if (rtc_state.espnow_channel < 1 || rtc_state.espnow_channel > 13) {
+            rtc_state.espnow_channel = 1;
+          }
+          id(espnow_bus).set_wifi_channel(rtc_state.espnow_channel);
+          id(espnow_bus).enable();
+          esp_wifi_set_max_tx_power(60);  // 15 dBm for 1 ms ESP-NOW burst
+      - script.execute: send_espnow_poll
+      - wait_until:
+          condition:
+            lambda: 'return id(espnow_ok);'
+          timeout: 120ms
+      - if:
+          condition:
+            lambda: 'return !id(espnow_ok);'
+          then:
+            - lambda: 'id(scan_ch) = 1;'
+            - while:
+                condition:
+                  lambda: 'return !id(espnow_ok) && id(scan_ch) <= 13;'
+                then:
+                  - if:
+                      condition:
+                        lambda: 'return id(scan_ch) != rtc_state.espnow_channel;'
+                      then:
+                        - lambda: 'id(espnow_bus).set_channel_from_action(id(scan_ch));'
+                        - script.execute: send_espnow_poll
+                        - wait_until:
+                            condition:
+                              lambda: 'return id(espnow_ok);'
+                            timeout: 60ms
+                        - if:
+                            condition:
+                              lambda: 'return id(espnow_ok);'
+                            then:
+                              - lambda: 'rtc_state.espnow_channel = id(scan_ch);'
+                  - lambda: 'id(scan_ch) += 1;'
+      - lambda: 'id(espnow_bus).disable();'
+      - if:
+          condition:
+            lambda: 'return id(espnow_ok) && !id(espnow_hold);'
+          then:
+            - lambda: 'esp_wifi_stop();'
+            - script.execute: draw_and_sleep
+          else:
+            # Either prevent_sleep/OTA hold is requested, or the bridge was
+            # unreachable: cleanly hand off the radio to Wi-Fi + MQTT fallback.
+            - lambda: |-
+                esp_wifi_stop();
+                esp_wifi_deinit();
+                id(use_wifi_sync) = true;
+            - wifi.enable
+            - delay: 20s
+            - script.execute: draw_and_sleep
+
   - id: draw_and_sleep
     mode: single
     then:
@@ -673,45 +675,57 @@ script:
             lambda: 'return id(painted);'
           then:
             - script.stop: draw_and_sleep
-      # only a sync wake (every 10th, or any wake before we've ever gotten valid
-      # data) connects to wifi/mqtt; wait for this cycle's fresh payloads before
-      # drawing. Plain 1-minute clock ticks skip this and draw from the persisted
-      # globals.
+      # from here on this wake paints and sleeps itself; don't let run_duration
+      # cut it off mid-refresh
+      - deep_sleep.prevent: deep_sleep_1
+      # only a Wi-Fi sync wake (fallback or OTA hold) waits for MQTT payloads
       - if:
           condition:
-            lambda: 'return id(is_sync_wake);'
+            lambda: 'return id(use_wifi_sync);'
           then:
             - wait_until:
                 condition:
-                  lambda: |-
-                    return id(date_str_id).has_state() && id(last_update_str_id).has_state()
-                        && id(daily_ok) && id(hourly_ok)
-                        && id(outdoor_temperature_id).has_state() && !std::isnan(id(outdoor_temperature_id).state)
-                        && id(outdoor_humidity_id).has_state() && !std::isnan(id(outdoor_humidity_id).state)
-                        && id(indoor_upper_temperature_id).has_state() && !std::isnan(id(indoor_upper_temperature_id).state)
-                        && id(indoor_lower_temperature_id).has_state() && !std::isnan(id(indoor_lower_temperature_id).state);
+                  lambda: 'return id(state_ok) && id(prevent_sleep).has_state();'
+                timeout: 15s
             - component.update: wifi_signal_strength
             - component.update: wifi_quality
-            - lambda: 'id(wifi_quality_pct) = id(wifi_quality).state;'
+            - lambda: 'rtc_state.wifi_quality_pct = id(wifi_quality).state;'
+            # Let MQTT status publishes flush before shutting down the radio
+            - delay: 50ms
+            - if:
+                condition:
+                  lambda: 'return id(prevent_sleep).state != "on";'
+                then:
+                  - mqtt.disable
+                  - delay: 20ms
+                  - wifi.disable
       - lambda: 'id(painted) = true;'
-      # Refresh tiers:
-      #   every 6h (wake_count % 360 == 0): full_update_every 1 = plain full, ghost-clearing
-      #   hourly, and the wake after the 6-hourly one: fast full
+      # Refresh tiers (refresh_mode, set in on_boot):
+      #   00:00/06:00/12:00/18:00: full_update_every 1 = plain full, ghost-clearing
+      #   every full hour, and the minute after the 6-hourly one: fast full
       #   otherwise (1 min ticks and 10 min syncs): partial refresh
-      # Partial compares against the controller's previous-image RAM, which the
-      # driver preserves by skipping the panel deep-sleep command whenever
-      # full_update_every > 1. The 6-hourly plain full does deep-sleep the panel
-      # (RAM lost), so the next wake is forced back to a full refresh; setup()
-      # seeds the counter so a cold/brownout boot also starts with a full one.
       - lambda: |-
-          const uint32_t wc = id(wake_count);
-          if (wc % 360 == 0) {
+          const bool clock_only = !id(is_sync_wake) && id(refresh_mode) == 0
+                               && esp_reset_reason() == ESP_RST_DEEPSLEEP;
+          if (id(refresh_mode) == 2) {
             id(epaper_display).set_full_update_every(1);
-          } else if (wc % 360 == 1 || wc % 60 == 0) {
+          } else if (id(refresh_mode) == 1) {
             id(epaper_display).set_full_update_every(60);
             id(epaper_display).set_update_count(0);
           } else {
             id(epaper_display).set_full_update_every(60);
+          }
+          if (clock_only) {
+            id(epaper_display).set_partial_rect(0, 0, 104, 44);
+          } else {
+            id(epaper_display).clear_partial_rect();
+          }
+          if (!id(use_wifi_sync) || id(prevent_sleep).state != "on") {
+            id(epaper_display).set_light_sleep_busy_gpio(13);
+            id(epaper_display).set_skip_frame_hash(true);
+          } else {
+            id(epaper_display).set_light_sleep_busy_gpio(-1);
+            id(epaper_display).set_skip_frame_hash(false);
           }
       - component.update: epaper_display
       # epaper_spi refreshes asynchronously through its state machine, so wait
@@ -720,30 +734,27 @@ script:
           condition:
             lambda: 'return id(epaper_display).is_idle();'
           timeout: 30s
-      # only sync wakes stamp this - a 1-minute wake's duration would just get
-      # overwritten by the next wake anyway, so the only value worth publishing
-      # is how long the last network (10min/1h) wake actually took.
+      - lambda: |-
+          const uint32_t elapsed = millis();
+          if (id(is_sync_wake)) {
+            rtc_state.last_sync_ms = elapsed;
+          } else {
+            rtc_state.last_clock_ms = elapsed;
+          }
       - if:
           condition:
-            lambda: 'return id(is_sync_wake);'
+            lambda: 'return !id(espnow_hold) && id(prevent_sleep).state != "on";'
           then:
-            - lambda: 'id(last_run_ms) = millis();'
-      # Correction only: on the 6-hourly wake give sntp up to 10s to sync, so its
-      # on_time_sync trigger writes the RTC. Bounded and skipped the moment it
-      # has synced; the other sync wakes never wait for it.
-      - if:
-          condition:
-            lambda: 'return id(wake_count) % 360 == 0;'
-          then:
-            - wait_until:
-                condition:
-                  lambda: 'return id(sntp_synced);'
-                timeout: 10s
-      - if:
-          condition:
-            lambda: 'return id(prevent_sleep).state != "on";'
-          then:
-            - deep_sleep.enter: deep_sleep_1
+            # sleep to just past the next minute boundary so every wake lands on
+            # the minute; the margin absorbs the sleep timer's tolerance so a wake
+            # never comes up in the previous minute
+            - deep_sleep.enter:
+                id: deep_sleep_1
+                sleep_duration: !lambda |-
+                  auto now = id(rtc_time).now();
+                  if (!now.is_valid())
+                    return 60000;
+                  return (60 - now.second) * 1000 + 2000;
           else:
             - logger.log: "prevent_sleep is on - staying awake"
 
@@ -753,6 +764,8 @@ display:
   - platform: epaper_spi
     id: epaper_display
     model: Seeed-reTerminal-E1001
+    data_rate: 20MHz
+    auto_clear_enabled: false
     update_interval: never
     lambda: |-
 
@@ -782,38 +795,33 @@ display:
       int text_width, x_offset, baseline, height;
       char buffer[25];
 
-      // HEADER: live clock (left) then date, split by a drawn tick (no font glyph needed).
-      // Ticks every wake, even the networkless ones, since the ESP32's RTC keeps counting
-      // through deep sleep.
-      auto now = id(sntp_time).now();
+      // HEADER: live clock (left) then date, split by a fixed divider tick.
+      // Ticks every wake, even the networkless ones, since on_boot seeds the clock
+      // from the PCF8563.
+      auto now = id(rtc_time).now();
       char time_buf[8];
+      char date_buf[40];
       if (now.is_valid()) {
-        // round to the nearest minute rather than truncate - the label holds for
-        // a full ~60s wake cycle, so rounding halves the worst-case drift (up to
-        // 59s late near a boundary) down to ~30s either side
-        int display_hour = now.hour;
-        int display_minute = now.minute;
-        if (now.second >= 30) {
-          display_minute++;
-          if (display_minute == 60) {
-            display_minute = 0;
-            display_hour = (display_hour + 1) % 24;
-          }
-        }
-        snprintf(time_buf, sizeof(time_buf), "%02d:%02d", display_hour, display_minute);
+        snprintf(time_buf, sizeof(time_buf), "%02d:%02d", now.hour, now.minute);
+        char month_day[32];
+        now.strftime(month_day, sizeof(month_day), "%A, %B ");
+        snprintf(date_buf, sizeof(date_buf), "%s%d", month_day, now.day_of_month);
       } else {
         snprintf(time_buf, sizeof(time_buf), "--:--");
+        date_buf[0] = '\0';
       }
       it.printf(8, 11, id(myFont26), id(black), "%s", time_buf);
-      id(myFont26).measure(time_buf, &text_width, &x_offset, &baseline, &height);
-      int tick_x = 8 + text_width + 16;
+      if (!id(is_sync_wake) && id(refresh_mode) == 0 && esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+        return;
+      }
+      const int tick_x = 110;
       it.filled_rectangle(tick_x, 12, 2, 24, id(black));
-      it.printf(tick_x + 16, 11, id(myFont26), id(black), "%s", id(date_str).c_str());
+      it.printf(tick_x + 16, 11, id(myFont26), id(black), "%s", date_buf);
 
       // STATUS CLUSTER (top right): battery, then wifi - right-aligned, gaps measured not guessed
       int cursor_x = 792;
 
-      float battery_percent = id(battery_level).state;
+      float battery_percent = rtc_state.battery_pct;
       const char *battery_icon = battery_percent >= 60 ? "\U000F12A3"
                                 : battery_percent >= 30 ? "\U000F12A2"
                                                          : "\U000F12A1";
@@ -827,7 +835,7 @@ display:
 
       cursor_x = battery_icon_x - 12;
 
-      float wifi_percent = id(wifi_quality_pct);
+      float wifi_percent = rtc_state.wifi_quality_pct;
       const char *wifi_icon;
       if (wifi_percent >= 75) {
         wifi_icon = "\U000F0928";
@@ -857,12 +865,12 @@ display:
       base_x = 8;
       base_y = 64;
 
-      float indoor_avg_temperature = (id(indoor_upper_temp) + id(indoor_lower_temp)) / 2.0f;
+      float indoor_avg_temperature = (rtc_state.indoor_upper_temp + rtc_state.indoor_lower_temp) / 2.0f;
 
       it.printf(base_x, base_y, id(icon_font_50), id(black), "\U000F18D7");
-      it.printf(base_x+64, base_y, id(myFont52), id(black), "%.1f°", id(outdoor_temp));
+      it.printf(base_x+64, base_y, id(myFont52), id(black), "%.1f°", rtc_state.outdoor_temp);
       it.printf(base_x, base_y+84, id(icon_font_50), id(black), "\U000F058E");
-      it.printf(base_x+64, base_y+84, id(myFont52), id(black), "%.0f%%", id(outdoor_hum));
+      it.printf(base_x+64, base_y+84, id(myFont52), id(black), "%.0f%%", rtc_state.outdoor_hum);
       it.printf(base_x, base_y+168, id(icon_font_50), id(black), "\U000F0F55");
       it.printf(base_x+64, base_y+168, id(myFont52), id(black), "%.1f°", indoor_avg_temperature);
 
@@ -871,25 +879,25 @@ display:
 
       // DAILY FORECAST
       for (int i = 0; i < 5; i++) {
-        const char *icon = icon_for(id(d_cond)[i]);
+        const char *icon = icon_for(rtc_state.d_cond[i]);
 
         base_x = 264 + 106*i;
         base_y = 70;
-        id(myFont26).measure(id(d_day)[i].data(), &text_width, &x_offset, &baseline, &height);
+        id(myFont26).measure(rtc_state.d_day[i], &text_width, &x_offset, &baseline, &height);
         int x_jour = base_x + (106 - text_width) / 2;
         id(icon_font_80).measure(icon, &text_width, &x_offset, &baseline, &height);
         int x_icon = base_x + (106 - text_width) / 2;
-        snprintf(buffer, sizeof(buffer), "%.0f", id(d_hi)[i]);
+        snprintf(buffer, sizeof(buffer), "%.0f", rtc_state.d_hi[i]);
         id(myFont26).measure(buffer, &text_width, &x_offset, &baseline, &height);
         int x_temp_max = base_x + (106 - text_width) / 2;
-        snprintf(buffer, sizeof(buffer), "%.0f", id(d_lo)[i]);
+        snprintf(buffer, sizeof(buffer), "%.0f", rtc_state.d_lo[i]);
         id(myFont26).measure(buffer, &text_width, &x_offset, &baseline, &height);
         int x_temp_min = base_x + (106 - text_width) / 2;
 
-        it.printf(x_jour, base_y, id(myFont26), id(black), "%s", id(d_day)[i].data());
+        it.printf(x_jour, base_y, id(myFont26), id(black), "%s", rtc_state.d_day[i]);
         it.printf(x_icon, base_y+34, id(icon_font_80), id(black), "%s", icon);
-        it.printf(x_temp_max, base_y+150, id(myFont26), id(black), "%.0f°", id(d_hi)[i]);
-        it.printf(x_temp_min, base_y+178, id(myFont26), id(black), "%.0f°", id(d_lo)[i]);
+        it.printf(x_temp_max, base_y+150, id(myFont26), id(black), "%.0f°", rtc_state.d_hi[i]);
+        it.printf(x_temp_min, base_y+178, id(myFont26), id(black), "%.0f°", rtc_state.d_lo[i]);
       }
 
       // divider 3: closes off the today/5-day block
@@ -904,7 +912,7 @@ display:
       it.printf(base_x, base_y+134, id(icon_font_20), id(black), "\U000F059D"); // wind speed
 
       for (int i = 0; i < 12; i++) {
-        const char *icon = icon_for(id(h_cond)[i]);
+        const char *icon = icon_for(rtc_state.h_cond[i]);
 
         base_x = 32 + 63*i;
         id(icon_font_50).measure(icon, &text_width, &x_offset, &baseline, &height);
@@ -912,22 +920,22 @@ display:
         it.printf(x_icon, base_y, id(icon_font_50), id(black), "%s", icon);
 
         // Right-aligned column values (63px column width, right border at base_x + 61)
-        id(myFont16).measure(id(h_time)[i].data(), &text_width, &x_offset, &baseline, &height);
+        id(myFont16).measure(rtc_state.h_time[i], &text_width, &x_offset, &baseline, &height);
         int x_time = base_x + 61 - text_width;
-        it.printf(x_time, base_y+62, id(myFont16), id(black), "%s", id(h_time)[i].data());
+        it.printf(x_time, base_y+62, id(myFont16), id(black), "%s", rtc_state.h_time[i]);
 
-        snprintf(buffer, sizeof(buffer), "%.0f°", id(h_temp)[i]);
+        snprintf(buffer, sizeof(buffer), "%.0f°", rtc_state.h_temp[i]);
         id(myFont16).measure(buffer, &text_width, &x_offset, &baseline, &height);
         int x_temp = base_x + 61 - text_width;
         it.printf(x_temp, base_y+86, id(myFont16), id(black), "%s", buffer);
 
-        snprintf(buffer, sizeof(buffer), "%.0f%%", id(h_prec)[i]);
+        snprintf(buffer, sizeof(buffer), "%.0f%%", rtc_state.h_prec[i]);
         id(myFont16).measure(buffer, &text_width, &x_offset, &baseline, &height);
         int x_precip = base_x + 61 - text_width;
         it.printf(x_precip, base_y+110, id(myFont16), id(black), "%s", buffer);
 
-        if (!std::isnan(id(h_wind)[i])) {
-          snprintf(buffer, sizeof(buffer), "%.0fkm/h", id(h_wind)[i]);
+        if (!std::isnan(rtc_state.h_wind[i])) {
+          snprintf(buffer, sizeof(buffer), "%.0fkm/h", rtc_state.h_wind[i]);
         } else {
           snprintf(buffer, sizeof(buffer), "-");
         }

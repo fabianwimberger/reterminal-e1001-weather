@@ -16,7 +16,7 @@ bool EPaperUC8179::initialise(bool partial) {
   // The state machine busy-waits before entering TRANSFER_DATA.
   this->command(CMD_POWER_ON);
   // Give the busy line time to assert before the state machine polls it
-  this->next_delay_ = 100;
+  this->next_delay_ = 15;
   return true;
 }
 
@@ -32,8 +32,12 @@ void EPaperUC8179::set_refresh_mode_() {
   this->cmd_data(CMD_CCSET, {0x02});
   if (this->partial_) {
     this->cmd_data(CMD_TSSET, {0x6E});
-    // Partial mode, with the window set to the full screen
-    this->set_partial_window_(0, this->width_ - 1, 0, this->height_ - 1);
+    if (this->use_partial_rect_) {
+      this->set_partial_window_(this->pr_x_start_, this->pr_x_end_, this->pr_y_start_, this->pr_y_end_);
+    } else {
+      // Partial mode, with the window set to the full screen
+      this->set_partial_window_(0, this->width_ - 1, 0, this->height_ - 1);
+    }
   } else {
     this->cmd_data(CMD_TSSET, {0x5A});
     this->command(CMD_PARTIAL_OUT);  // exit partial mode
@@ -45,6 +49,24 @@ bool HOT EPaperUC8179::transfer_data() {
   const size_t buffer_length = this->buffer_length_;
   if (this->current_data_index_ == 0) {
     this->set_refresh_mode_();
+  }
+  // Sub-window partial refresh: transfer only the bytes inside the partial rectangle
+  if (this->partial_ && this->use_partial_rect_) {
+    const size_t x_byte_start = this->pr_x_start_ / 8;
+    const size_t x_byte_len = (this->pr_x_end_ - this->pr_x_start_ + 1) / 8;
+    uint8_t row_buf[128];
+    this->command(CMD_DTM2);
+    this->start_data_();
+    for (uint16_t y = this->pr_y_start_; y <= this->pr_y_end_; y++) {
+      const size_t row_off = static_cast<size_t>(y) * this->row_width_ + x_byte_start;
+      for (size_t i = 0; i < x_byte_len; i++) {
+        row_buf[i] = this->buffer_[row_off + i];
+      }
+      this->write_array(row_buf, x_byte_len);
+    }
+    this->disable();
+    this->current_data_index_ = 0;
+    return true;
   }
   // Fast full refresh sends the previous-image plane as well, so that every pixel transitions
   const bool two_pass = this->is_using_partial_update_() && !this->partial_;
@@ -115,7 +137,7 @@ void EPaperUC8179::refresh_screen(bool /*partial*/) {
   this->command(CMD_REFRESH);  // DISPLAY REFRESH
   // Delay the next busy poll: the busy line takes a short time to assert after
   // the refresh command, and polling too early would read it as already idle
-  this->next_delay_ = 100;
+  this->next_delay_ = 15;
 }
 
 void EPaperUC8179::power_off() {

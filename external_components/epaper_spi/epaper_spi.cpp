@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cinttypes>
 #ifdef USE_ESP32
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
 #endif
 #include "esphome/core/application.h"
@@ -218,6 +220,18 @@ void EPaperBase::loop() {
       }
       if (busy_for > FAST_BUSY_POLL_MS)
         this->high_frequency_loop_.stop();
+#ifdef USE_ESP32
+      if (this->light_sleep_busy_gpio_ >= 0 && !this->is_idle_()) {
+        const auto pin = static_cast<gpio_num_t>(this->light_sleep_busy_gpio_);
+        gpio_wakeup_enable(pin, GPIO_INTR_HIGH_LEVEL);
+        esp_sleep_enable_gpio_wakeup();
+        esp_sleep_enable_timer_wakeup(2000ULL * 1000ULL);
+        esp_light_sleep_start();
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+        return;
+      }
+#endif
 #if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERBOSE
       if (now - this->waiting_for_idle_last_print_ >= 1000) {
         ESP_LOGV(TAG, "Waiting for idle in state %s", LOG_STR_ARG(this->epaper_state_to_string_()));
@@ -284,7 +298,7 @@ void EPaperBase::process_state_() {
         this->set_state_(EPaperState::IDLE);
         return;
       }
-      if (this->is_using_partial_update_()) {
+      if (this->is_using_partial_update_() && !this->skip_frame_hash_) {
         const uint32_t frame_hash = this->buffer_hash_();
         if (this->update_count_ != 0 && this->shown_hash_valid_ && frame_hash == this->shown_hash_) {
           ESP_LOGD(TAG, "Frame unchanged, refresh skipped");

@@ -70,6 +70,11 @@ class EPaperBase : public Display,
   void set_full_update_every(uint8_t full_update_every) { this->full_update_every_ = full_update_every; }
   // Seed the update counter so the first refresh of a boot can be a partial one.
   void set_update_count(uint8_t count) { this->update_count_ = count; }
+  // Enable ESP32 light sleep while waiting on the busy pin (pass physical GPIO number, or -1 to disable).
+  // Only enable when Wi-Fi/BLE are off.
+  void set_light_sleep_busy_gpio(int gpio_num) { this->light_sleep_busy_gpio_ = gpio_num; }
+  // Skip the 48 KB FNV-1a frame hash on single-refresh deep-sleep wakes.
+  void set_skip_frame_hash(bool skip) { this->skip_frame_hash_ = skip; }
   void dump_config() override;
 
   void command(uint8_t value);
@@ -237,6 +242,8 @@ class EPaperBase : public Display,
   uint8_t transform_{};
   uint8_t effective_transform_{};
   uint8_t update_count_{};
+  int light_sleep_busy_gpio_{-1};
+  bool skip_frame_hash_{false};
   bool full_update_requested_{};
   bool partial_{};  // the update in progress is a partial one; set when UPDATE moves to RESET
   // these values represent the bounds of the updated buffer. Note that x_high and y_high
