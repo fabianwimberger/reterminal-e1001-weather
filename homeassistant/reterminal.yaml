@@ -130,75 +130,38 @@ automation:
   - id: reterminal_publish_mqtt_state
     alias: "reTerminal E1001 - Publish State to MQTT"
     description: >-
-      Publishes outdoor/indoor temperatures, the forecast JSON and the date to
-      retained MQTT topics every minute; the display picks them up on its next
-      sync wake.
+      Publishes outdoor/indoor temperatures, the forecast JSON, and the current
+      Unix epoch timestamp as a single retained MQTT JSON payload every minute;
+      the display picks it up on its next sync wake, formats the date locally,
+      and syncs its on-board PCF8563 RTC without SNTP.
     triggers:
       - trigger: time_pattern
         minutes: "/1"
+      - trigger: homeassistant
+        event: start
     actions:
-      - if:
-          - condition: template
-            value_template: "{{ is_number(states('sensor.outdoor_temperature')) }}"  # CHANGE
-        then:
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/outdoor_temperature
-              payload: "{{ states('sensor.outdoor_temperature') }}"  # CHANGE
-              retain: true
-      - if:
-          - condition: template
-            value_template: "{{ is_number(states('sensor.outdoor_humidity')) }}"  # CHANGE
-        then:
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/outdoor_humidity
-              payload: "{{ states('sensor.outdoor_humidity') }}"  # CHANGE
-              retain: true
-      # The display shows the average of these two; publish the same sensor
-      # to both topics if there is only one indoor reading
-      - if:
-          - condition: template
-            value_template: "{{ is_number(states('sensor.house_upper_floor')) }}"  # CHANGE
-        then:
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/indoor_upper
-              payload: "{{ states('sensor.house_upper_floor') }}"  # CHANGE
-              retain: true
-      - if:
-          - condition: template
-            value_template: "{{ is_number(states('sensor.house_lower_floor')) }}"  # CHANGE
-        then:
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/indoor_lower
-              payload: "{{ states('sensor.house_lower_floor') }}"  # CHANGE
-              retain: true
-      - if:
-          - condition: template
-            value_template: "{{ states('sensor.reterminal_forecast') not in ['unknown', 'unavailable', 'none'] }}"
-        then:
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/daily_forecast
-              payload: "{{ state_attr('sensor.reterminal_forecast', 'daily') }}"
-              retain: true
-          - action: mqtt.publish
-            data:
-              topic: home/reterminal/hourly_forecast
-              payload: "{{ state_attr('sensor.reterminal_forecast', 'hourly') }}"
-              retain: true
+      - variables:
+          state_payload: >-
+            {{ {
+              'ts': now().timestamp() | int,
+              'ot': states('sensor.outdoor_temperature') | float(none),
+              'oh': states('sensor.outdoor_humidity') | float(none),
+              'iu': states('sensor.house_upper_floor') | float(none),
+              'il': states('sensor.house_lower_floor') | float(none),
+              'd': state_attr('sensor.reterminal_forecast', 'daily') or [],
+              'h': state_attr('sensor.reterminal_forecast', 'hourly') or []
+            } | tojson }}
       - action: mqtt.publish
         data:
-          topic: home/reterminal/date
-          payload: "{{ now().strftime('%A, %B %-d') }}"
+          topic: home/reterminal/state
           retain: true
-      - action: mqtt.publish
-        data:
-          topic: home/reterminal/last_update
-          payload: "{{ now().strftime('%H:%M') }}"
-          retain: true
+          payload: "{{ state_payload }}"
+      # Optional: push the same payload to an ESP-NOW bridge device
+      # - action: esphome.espnow_bridge_set_reterminal_state
+      #   continue_on_error: true
+      #   data:
+      #     payload: "{{ state_payload }}"
+      #     prevent_sleep: "{{ is_state('input_boolean.reterminal_prevent_sleep', 'on') }}"
     mode: single
 
   - id: reterminal_publish_prevent_sleep
@@ -214,4 +177,40 @@ automation:
           topic: home/reterminal/prevent_sleep
           payload: "{{ states('input_boolean.reterminal_prevent_sleep') }}"
           retain: true
+      # Optional: mirror prevent_sleep to the ESP-NOW bridge
+      # - action: esphome.espnow_bridge_set_reterminal_prevent_sleep
+      #   continue_on_error: true
+      #   data:
+      #     prevent_sleep: "{{ is_state('input_boolean.reterminal_prevent_sleep', 'on') }}"
     mode: single
+
+  - id: reterminal_forward_espnow_telemetry
+    alias: "reTerminal E1001 - Forward ESP-NOW Telemetry to MQTT"
+    description: >-
+      Forwards telemetry events relayed from an ESP-NOW bridge to the retained
+      MQTT status topics.
+    triggers:
+      - trigger: event
+        event_type: esphome.reterminal_telemetry
+    actions:
+      - repeat:
+          for_each:
+            - room_temperature
+            - room_humidity
+            - battery_level
+            - battery_voltage
+            - chip_temperature
+            - wifi_signal
+            - last_wake_duration
+            - last_clock_wake_duration
+          sequence:
+            - if:
+                - condition: template
+                  value_template: "{{ trigger.event.data.get(repeat.item, '') != '' }}"
+              then:
+                - action: mqtt.publish
+                  data:
+                    topic: "home/reterminal/status/{{ repeat.item }}"
+                    payload: "{{ trigger.event.data[repeat.item] }}"
+                    retain: true
+    mode: queued
