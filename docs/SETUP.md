@@ -98,19 +98,15 @@ Create the groups once via YAML (or as UI helpers with the same settings —
 `type: mean`, `ignore_non_numeric` on). The group definitions are already part
 of the package in step 5; the only thing you edit there is the member list.
 
-Two details worth copying from the tested setup:
+One detail worth copying from the tested setup:
 
 - **The weather provider is part of the outdoor averages.** The temperature
   shown next to the forecast then comes from the same source as the forecast,
   which makes the display internally consistent.
-- **The display's own room sensor joins the lower-floor group.** After the
-  first sync the device publishes `sensor.reterminal_room_temperature` via
-  MQTT discovery; adding it to the group means the room the display hangs in
-  contributes to its own indoor reading.
 
-Only one indoor reading available? Publish the same sensor to both
-`indoor_upper` and `indoor_lower` in the automation — the display shows their
-average, which then equals that one sensor.
+Only one indoor reading available? Put the same sensor in both `iu` and `il`
+in the automation payload — the display shows their average, which then equals
+that one sensor.
 
 ## 5. Home Assistant package
 
@@ -154,29 +150,47 @@ mosquitto_sub -h <broker-host> -u homeassistant -P '<password>' \
   -t 'home/reterminal/#' -v
 ```
 
-Within a minute you should see every topic in the automation with `retain`
-set. Retained messages persist on the broker — that's the whole mechanism:
-the device reads them the moment it subscribes, on a wake that lasts a few
-seconds.
+Within a minute you should see `home/reterminal/state` (compact JSON with `ts`,
+temperatures, `d`, and `h`) and `home/reterminal/prevent_sleep` with `retain`
+set. Retained messages persist on the broker so the device reads them the
+moment it subscribes.
 
-## 7. Flash the device
+## 7. Optional: ESP-NOW bridge
+
+If you want to drop the 15-minute sync wake from ~1.5–2 s of Wi-Fi down to a
+~77 ms ESP-NOW burst, you can bridge Home Assistant to the display through any
+always-on ESP32 running ESPHome 2026.11+ (tested alongside `bluetooth_proxy`
+on an ESP32-S3):
+
+1. Copy `reterminal_espnow_proto.h` next to your bridge YAML.
+2. Include `esphome/espnow-bridge.yaml` (or merge its blocks into your bridge
+   YAML) and set `reterminal_mac` to the reTerminal's Wi-Fi STA MAC address.
+3. Flash the bridge over OTA.
+4. In `homeassistant/reterminal.yaml`, uncomment the two optional bridge
+   actions (`set_reterminal_state` and `set_reterminal_prevent_sleep`) and
+   replace `espnow_bridge` with your bridge's ESPHome node name.
+5. In `reterminal-e1001.yaml`, set `sync_mode: espnow` and
+   `espnow_bridge_mac` to the bridge's **Wi-Fi STA MAC address** (on ESP32-S3,
+   the Bluetooth MAC shown in Home Assistant is `STA MAC + 2`).
+
+The reTerminal auto-discovers the bridge's Wi-Fi channel (1–13) on first sync
+and caches it in RTC RAM. Turning on `input_boolean.reterminal_prevent_sleep`
+sets a hold flag in the ESP-NOW reply so the display brings up Wi-Fi for OTA.
+
+## 8. Flash the device
 
 Follow the README Quick Start: `cp secrets.yaml.example secrets.yaml`, fill in
 Wi-Fi, MQTT (the `reterminal-e1001` credentials from step 1), OTA password and
 static IP, then `esphome run reterminal-e1001.yaml` over USB. Later updates go
 over the air (see README).
 
-The date label (`Thursday, September 18`) is produced by the automation's
-`strftime('%A, %B %-d')` — it renders in the locale of the machine running
-Home Assistant, which is what the tested setup uses.
-
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | Display shows stale values forever | topic prefix mismatch between ESPHome `topic` substitution and the package | make both `home/reterminal` |
-| `--:--` clock, everything else fine | RTC never seeded, or SNTP unreachable | first sync wake needs Wi-Fi + broker reachable; check `sensor.reterminal_*` discovery entities appeared |
+| `--:--` clock, everything else fine | RTC never seeded | first sync wake needs HA's `home/reterminal/state` payload with `ts`; check `sensor.reterminal_*` discovery entities appeared |
+| ESP-NOW falls back to Wi-Fi | wrong bridge MAC (e.g. BLE MAC instead of Wi-Fi STA MAC) or bridge offline | verify bridge's Wi-Fi STA MAC and that `esphome.<bridge>_set_reterminal_state` runs |
 | Forecast area blank | `sensor.reterminal_forecast` unavailable | weather entity wrong or provider doesn't support `weather.get_forecasts` |
 | Outdoor fields blank | outdoor group has no numeric members | fix group members; check the automation's `last_triggered` |
 | Battery % jumps oddly | calibration table in the YAML is for the tested cell | edit the `calibrate_linear` rows for your pack |
-| Date in wrong language | `strftime` uses HA host locale | change the `%A`/`%B` payload or pass a locale to HA |

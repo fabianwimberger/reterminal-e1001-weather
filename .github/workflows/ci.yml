@@ -18,10 +18,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install esphome
-      - name: Validate config
+      - name: Validate config (wifi + espnow modes)
         run: |
           cp secrets.yaml.example secrets.yaml
           esphome config reterminal-e1001.yaml
+          esphome -s sync_mode espnow config reterminal-e1001.yaml
 
   compile:
     runs-on: ubuntu-latest

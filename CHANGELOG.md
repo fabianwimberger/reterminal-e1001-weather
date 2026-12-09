@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.0] - 2026-12-09
+
+Cuts active battery draw by roughly 70% with selectable Wi-Fi or ESP-NOW sync, clock-only partial display updates, RTC RAM state, and light sleep during panel refresh.
+
+### Features
+
+- Selectable sync transport (`sync_mode: wifi` or `espnow`) and configurable `sync_interval_min` (default 15 minutes), with automatic Wi-Fi/MQTT fallback for OTA and bridge outages.
+- Optional ESP-NOW bridge package (`esphome/espnow-bridge.yaml`) and shared 110-byte binary protocol (`reterminal_espnow_proto.h`) that replaces ~2 s Wi-Fi syncs with ~77 ms radio bursts and works alongside `bluetooth_proxy` on an ESP32-S3.
+- Sub-rectangle partial refresh (`104x44` px, 572 bytes at 20 MHz SPI) for 1-minute clock ticks, trimmed busy-wait delays (15 ms), and ESP32 light sleep with GPIO13 wakeup while the panel refreshes.
+- `RTC_DATA_ATTR` state storage (`reterminal_rtc.h`) eliminating daily NVS flash writes, 80 MHz CPU clock, QIO flash mode, silent bootloader, and 2-hour fast-full refresh cadence.
+- Single retained JSON MQTT payload (`home/reterminal/state`) with Unix epoch time for 6-hourly PCF8563 RTC sync (no SNTP) and local date formatting; radio shuts down before refreshing the display.
+- `Last Clock Wake Duration` diagnostic sensor; battery ADC reads moved to sync wakes only; SHT40 sensor removed.
+
+### Documentation & Links
+
+- [README](https://github.com/fabianwimberger/reterminal-e1001-weather#readme)
+- [Setup guide](https://github.com/fabianwimberger/reterminal-e1001-weather/blob/v1.1.0/docs/SETUP.md)
+- [Full changelog](https://github.com/fabianwimberger/reterminal-e1001-weather/compare/v1.0.3...v1.1.0)
+
 ## [v1.0.3] - 2026-11-21
 
 Syncs the vendored e-paper driver with the upstream ESPHome 2026.11 rework and keeps partial refreshes clean on battery displays.
