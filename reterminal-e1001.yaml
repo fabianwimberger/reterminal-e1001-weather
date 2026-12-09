@@ -225,6 +225,11 @@ globals:
     restore_value: no
     initial_value: '1'
 
+  - id: espnow_try
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'
+
   - id: painted
     type: bool
     restore_value: no
@@ -273,10 +278,16 @@ espnow:
               rtc_state.h_prec[i] = decode_u8(pkt->hourly[i].prec);
               rtc_state.h_wind[i] = decode_u8(pkt->hourly[i].wind);
             }
-            if (pkt->epoch > 1700000000 && (id(refresh_mode) == 2 || !id(rtc_time).now().is_valid())) {
-              struct timeval tv = { .tv_sec = static_cast<time_t>(pkt->epoch), .tv_usec = 0 };
-              settimeofday(&tv, nullptr);
-              id(rtc_time).write_time();
+            if (pkt->epoch > 1700000000) {
+              auto now_rtc = id(rtc_time).now();
+              const int64_t drift = now_rtc.is_valid()
+                  ? static_cast<int64_t>(pkt->epoch) - static_cast<int64_t>(now_rtc.timestamp)
+                  : 9999;
+              if (!now_rtc.is_valid() || id(refresh_mode) == 2 || drift > 2 || drift < -2) {
+                struct timeval tv = { .tv_sec = static_cast<time_t>(pkt->epoch), .tv_usec = 0 };
+                settimeofday(&tv, nullptr);
+                id(rtc_time).write_time();
+              }
             }
             rtc_state.valid = true;
           }
@@ -618,12 +629,18 @@ script:
           }
           id(espnow_bus).set_wifi_channel(rtc_state.espnow_channel);
           id(espnow_bus).enable();
-          esp_wifi_set_max_tx_power(60);  // 15 dBm for 1 ms ESP-NOW burst
-      - script.execute: send_espnow_poll
-      - wait_until:
+          esp_wifi_set_max_tx_power(78);  // 19.5 dBm for 1 ms ESP-NOW burst
+          id(espnow_try) = 0;
+      - while:
           condition:
-            lambda: 'return id(espnow_ok);'
-          timeout: 120ms
+            lambda: 'return !id(espnow_ok) && id(espnow_try) < 3;'
+          then:
+            - script.execute: send_espnow_poll
+            - wait_until:
+                condition:
+                  lambda: 'return id(espnow_ok);'
+                timeout: 100ms
+            - lambda: 'id(espnow_try) += 1;'
       - if:
           condition:
             lambda: 'return !id(espnow_ok);'
@@ -658,11 +675,10 @@ script:
             - script.execute: draw_and_sleep
           else:
             # Either prevent_sleep/OTA hold is requested, or the bridge was
-            # unreachable: cleanly hand off the radio to Wi-Fi + MQTT fallback.
-            - lambda: |-
-                esp_wifi_stop();
-                esp_wifi_deinit();
-                id(use_wifi_sync) = true;
+            # unreachable: hand off to Wi-Fi + MQTT fallback. Leave Wi-Fi
+            # initialized so ESPHome's wifi_lazy_init_() restarts the driver
+            # cleanly with the STA netif bound.
+            - lambda: 'id(use_wifi_sync) = true;'
             - wifi.enable
             - delay: 20s
             - script.execute: draw_and_sleep

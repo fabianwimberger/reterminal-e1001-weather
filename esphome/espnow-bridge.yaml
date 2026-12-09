@@ -60,7 +60,10 @@ api:
             pkt.version = ESPNOW_PROTO_VER;
             pkt.type = PKT_TYPE_STATE;
             pkt.flags = STATE_FLAG_VALID_DATA | (prevent_sleep ? STATE_FLAG_PREVENT_SLEEP : 0);
-            if (!doc["ts"].isNull()) pkt.epoch = doc["ts"].as<uint32_t>();
+            if (!doc["ts"].isNull()) {
+              pkt.epoch = doc["ts"].as<uint32_t>();
+              id(rt_epoch_rx_ms) = millis();
+            }
             pkt.outdoor_temp_x10 = doc["ot"].isNull() ? NAN_I16 : encode_x10(doc["ot"].as<float>());
             pkt.outdoor_hum = doc["oh"].isNull() ? NAN_U8 : encode_u8(doc["oh"].as<float>());
             pkt.indoor_upper_x10 = doc["iu"].isNull() ? NAN_I16 : encode_x10(doc["iu"].as<float>());
@@ -120,6 +123,10 @@ api:
             }
 
 globals:
+  - id: rt_epoch_rx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   - id: rt_rx_rssi
     type: int
     restore_value: no
@@ -166,7 +173,11 @@ espnow:
           if (poll->magic != ESPNOW_PROTO_MAGIC || poll->version != ESPNOW_PROTO_VER || poll->type != PKT_TYPE_POLL) {
             return;
           }
-          id(espnow_bus).send(info.src_addr, reinterpret_cast<const uint8_t *>(&rt_pkt), sizeof(ReTerminalStatePacket));
+          ReTerminalStatePacket reply = rt_pkt;
+          if (reply.epoch > 1700000000 && id(rt_epoch_rx_ms) != 0) {
+            reply.epoch += (millis() - id(rt_epoch_rx_ms)) / 1000;
+          }
+          id(espnow_bus).send(info.src_addr, reinterpret_cast<const uint8_t *>(&reply), sizeof(ReTerminalStatePacket));
           const int rssi = info.rx_ctrl != nullptr ? info.rx_ctrl->rssi : 0;
           ESP_LOGI("reterminal", "Poll RX (rssi=%d dBm, ch=%u) -> replied %u B (valid=%d hold=%d)",
                    rssi, (unsigned) id(espnow_bus).get_wifi_channel(),
