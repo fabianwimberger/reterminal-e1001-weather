@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.1] - 2026-12-09
+
+Fixes spurious Wi-Fi fallbacks, slow fallback handoff, and clock lag in ESP-NOW sync mode.
+
+### Fixes
+
+- Retry the cached ESP-NOW channel up to three times (`100 ms` each) before scanning other channels, and raise the 1 ms ESP-NOW TX burst to 19.5 dBm so a single dropped frame no longer triggers a Wi-Fi fallback.
+- Remove the manual `esp_wifi_stop()` / `esp_wifi_deinit()` before `wifi.enable` on fallback/OTA wakes, letting ESPHome's `wifi_lazy_init_()` bind the STA netif without stalling for the 30 s connect timeout.
+- Advance the cached Unix timestamp on the ESP-NOW bridge by elapsed uptime (`(millis() - rx_ms) / 1000`) when replying, and sync the PCF8563 RTC whenever drift exceeds 2 s so the clock stays aligned with wall time.
+
+### Documentation & Links
+
+- [README](https://github.com/fabianwimberger/reterminal-e1001-weather#readme)
+- [Full changelog](https://github.com/fabianwimberger/reterminal-e1001-weather/compare/v1.1.0...v1.1.1)
+
 ## [v1.1.0] - 2026-12-09
 
 Cuts active battery draw by roughly 70% with selectable Wi-Fi or ESP-NOW sync, clock-only partial display updates, RTC RAM state, and light sleep during panel refresh.
