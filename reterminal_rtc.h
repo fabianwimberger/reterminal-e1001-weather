@@ -8,12 +8,13 @@
 #include <esp_wifi.h>
 #include "reterminal_espnow_proto.h"
 
-static constexpr uint32_t RTC_STATE_MAGIC = 0x52544533;
+static constexpr uint32_t RTC_STATE_MAGIC = 0x52544534;
 
 struct RtcWeatherState {
   uint32_t magic;
   bool valid;
   uint8_t espnow_channel;
+  uint8_t espnow_miss_count;
   int8_t last_rssi;
   float outdoor_temp;
   float outdoor_hum;
