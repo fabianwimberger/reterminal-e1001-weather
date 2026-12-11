@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.2] - 2026-12-11
+
+Fixes the 11 dBm ESP-NOW TX power clamp, the 31 s Wi-Fi fallback scan timeout, and unnecessary Wi-Fi fallbacks on transient ESP-NOW misses.
+
+### Fixes
+
+- Raise `wifi.output_power` from `11dBm` to `20dBm` and pass `80` (20 dBm) to `esp_wifi_set_max_tx_power()`. The previous `11dBm` setting compiled `CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=11` into the PHY init table, silently clamping runtime ESP-NOW TX power by 9 dB.
+- Call `esp_wifi_stop()` and pause `50 ms` before `wifi.enable` on ESP-NOW to Wi-Fi handoffs so `WiFiComponent::loop()` drains the queued `WIFI_EVENT_STA_STOP` event before `start_connecting()` runs, avoiding the 31 s `WIFI_SCAN_TIMEOUT_MS` stall.
+- Widen the ESP-NOW retry window to five `120 ms` polls on the cached channel, followed by a `50 ms` channel scan and a final `120 ms` cached-channel retry to span BLE coexistence and modem-sleep windows on the bridge.
+- Track consecutive ESP-NOW misses in RTC RAM (`espnow_miss_count`) and keep cached weather across one or two transient misses, falling back to Wi-Fi only after three consecutive misses, on cold boot, or when `prevent_sleep` is requested.
+
+### Documentation & Links
+
+- [README](https://github.com/fabianwimberger/reterminal-e1001-weather#readme)
+- [Full changelog](https://github.com/fabianwimberger/reterminal-e1001-weather/compare/v1.1.1...v1.1.2)
+
 ## [v1.1.1] - 2026-12-09
 
 Fixes spurious Wi-Fi fallbacks, slow fallback handoff, and clock lag in ESP-NOW sync mode.

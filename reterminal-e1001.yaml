@@ -152,7 +152,7 @@ wifi:
   on_connect:
     then:
       - mqtt.enable
-  output_power: 11dBm
+  output_power: 20dBm
 
 time:
   # On-board NXP PCF8563 (I2C 0x51). Read once at boot in on_boot so the system
@@ -290,6 +290,7 @@ espnow:
               }
             }
             rtc_state.valid = true;
+            rtc_state.espnow_miss_count = 0;
           }
           id(espnow_ok) = true;
 
@@ -459,6 +460,7 @@ text_sensor:
             }
 
             rtc_state.valid = true;
+            rtc_state.espnow_miss_count = 0;
             id(state_ok) = true;
 
   - platform: mqtt_subscribe
@@ -629,17 +631,17 @@ script:
           }
           id(espnow_bus).set_wifi_channel(rtc_state.espnow_channel);
           id(espnow_bus).enable();
-          esp_wifi_set_max_tx_power(78);  // 19.5 dBm for 1 ms ESP-NOW burst
+          esp_wifi_set_max_tx_power(80);  // 20 dBm for 1 ms ESP-NOW burst
           id(espnow_try) = 0;
       - while:
           condition:
-            lambda: 'return !id(espnow_ok) && id(espnow_try) < 3;'
+            lambda: 'return !id(espnow_ok) && id(espnow_try) < 5;'
           then:
             - script.execute: send_espnow_poll
             - wait_until:
                 condition:
                   lambda: 'return id(espnow_ok);'
-                timeout: 100ms
+                timeout: 120ms
             - lambda: 'id(espnow_try) += 1;'
       - if:
           condition:
@@ -659,29 +661,58 @@ script:
                         - wait_until:
                             condition:
                               lambda: 'return id(espnow_ok);'
-                            timeout: 60ms
+                            timeout: 50ms
                         - if:
                             condition:
                               lambda: 'return id(espnow_ok);'
                             then:
                               - lambda: 'rtc_state.espnow_channel = id(scan_ch);'
                   - lambda: 'id(scan_ch) += 1;'
-      - lambda: 'id(espnow_bus).disable();'
+            - if:
+                condition:
+                  lambda: 'return !id(espnow_ok);'
+                then:
+                  # Final retry back on cached channel after scanning 1..13
+                  # (spans a second BLE/DTIM window on the bridge).
+                  - lambda: 'id(espnow_bus).set_channel_from_action(rtc_state.espnow_channel);'
+                  - script.execute: send_espnow_poll
+                  - wait_until:
+                      condition:
+                        lambda: 'return id(espnow_ok);'
+                      timeout: 120ms
+      - lambda: |-
+          id(espnow_bus).disable();
+          // Always stop Wi-Fi before deciding next step: on Wi-Fi fallback, the
+          // 50 ms pause below lets WiFiComponent::loop() drain WIFI_EVENT_STA_STOP
+          // before wifi.enable calls wifi_lazy_init_() + start_connecting(), avoiding
+          // the stale STA_STOP wiping s_sta_connecting and triggering a 31 s scan timeout.
+          esp_wifi_stop();
       - if:
           condition:
             lambda: 'return id(espnow_ok) && !id(espnow_hold);'
           then:
-            - lambda: 'esp_wifi_stop();'
             - script.execute: draw_and_sleep
           else:
-            # Either prevent_sleep/OTA hold is requested, or the bridge was
-            # unreachable: hand off to Wi-Fi + MQTT fallback. Leave Wi-Fi
-            # initialized so ESPHome's wifi_lazy_init_() restarts the driver
-            # cleanly with the STA netif bound.
-            - lambda: 'id(use_wifi_sync) = true;'
-            - wifi.enable
-            - delay: 20s
-            - script.execute: draw_and_sleep
+            - if:
+                condition:
+                  lambda: |-
+                    if (id(espnow_hold) || !rtc_state.valid) {
+                      return true;
+                    }
+                    rtc_state.espnow_miss_count += 1;
+                    return rtc_state.espnow_miss_count >= 3;
+                then:
+                  # Prevent-sleep/OTA hold, cold boot, or 3 consecutive ESP-NOW
+                  # misses: hand off to Wi-Fi + MQTT fallback.
+                  - lambda: 'id(use_wifi_sync) = true;'
+                  - delay: 50ms
+                  - wifi.enable
+                  - delay: 20s
+                  - script.execute: draw_and_sleep
+                else:
+                  # Transient single/double ESP-NOW miss: keep cached weather for
+                  # another sync interval instead of spending a Wi-Fi wake.
+                  - script.execute: draw_and_sleep
 
   - id: draw_and_sleep
     mode: single
