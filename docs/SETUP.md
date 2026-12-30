@@ -1,14 +1,13 @@
-# Setup Guide
+# Setup guide
 
-This is the exact setup the display was built and tested against. Follow it top
-to bottom and you end up with the same system: a Mosquitto broker, Home
-Assistant publishing every value the screen shows as retained MQTT messages,
-and a mean-group-based entity setup that keeps working when individual room
-sensors drop out.
+This guide sets up:
 
-The [README](../README.md) covers what the device does and why; this guide is the
-step-by-step. Everything here lives on the Home Assistant side — the device
-firmware is flashed last, in step 6.
+- a Mosquitto broker with one user per client
+- Home Assistant publishing everything the screen shows as retained MQTT messages
+- averaged sensor groups that keep working when a single room sensor drops out
+- the display itself, flashed in step 7
+
+This is the setup the display was built and tested with. An [ESP-NOW bridge](#optional-esp-now-bridge) is optional and can be added afterwards. The [README](../README.md) covers what the device does.
 
 ## 1. MQTT broker
 
@@ -98,11 +97,8 @@ Create the groups once via YAML (or as UI helpers with the same settings —
 `type: mean`, `ignore_non_numeric` on). The group definitions are already part
 of the package in step 5; the only thing you edit there is the member list.
 
-One detail worth copying from the tested setup:
-
-- **The weather provider is part of the outdoor averages.** The temperature
-  shown next to the forecast then comes from the same source as the forecast,
-  which makes the display internally consistent.
+The weather provider is part of the outdoor averages. The temperature shown
+next to the forecast then comes from the same source as the forecast.
 
 Only one indoor reading available? Put the same sensor in both `iu` and `il`
 in the automation payload — the display shows their average, which then equals
@@ -155,7 +151,33 @@ temperatures, `d`, and `h`) and `home/reterminal/prevent_sleep` with `retain`
 set. Retained messages persist on the broker so the device reads them the
 moment it subscribes.
 
-## 7. Optional: ESP-NOW bridge
+## 7. Flash the device
+
+In a clone of the repository:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install esphome
+cp secrets.yaml.example secrets.yaml
+```
+
+Fill in Wi-Fi, static IP, OTA password and MQTT in `secrets.yaml`. Use the
+credentials of the `reterminal-e1001` user from step 1 (the example file has a
+different user name). Then flash over USB:
+
+```bash
+.venv/bin/esphome run reterminal-e1001.yaml
+```
+
+Later updates go over the air: turn on
+`input_boolean.reterminal_prevent_sleep`, wait for the next sync (every 15
+minutes by default), run `.venv/bin/esphome upload reterminal-e1001.yaml`, then
+turn it off.
+
+## Optional: ESP-NOW bridge
+
+> [!NOTE]
+> Skip this section unless you want shorter syncs. The display works without a bridge.
 
 If you want to drop the 15-minute sync wake from ~1.5–2 s of Wi-Fi down to a
 ~77 ms ESP-NOW burst, you can bridge Home Assistant to the display through any
@@ -172,19 +194,13 @@ on an ESP32-S3):
 5. In `reterminal-e1001.yaml`, set `sync_mode: espnow` and
    `espnow_bridge_mac` to the bridge's **Wi-Fi STA MAC address** (on ESP32-S3,
    the Bluetooth MAC shown in Home Assistant is `STA MAC + 2`).
+6. Flash the display again, as in step 7.
 
 The reTerminal auto-discovers the bridge's Wi-Fi channel (1–13) on first sync
 and caches it in RTC RAM. Turning on `input_boolean.reterminal_prevent_sleep`
 sets a hold flag in the ESP-NOW reply so the display brings up Wi-Fi for OTA.
 
-## 8. Flash the device
-
-Follow the README Quick Start: `cp secrets.yaml.example secrets.yaml`, fill in
-Wi-Fi, MQTT (the `reterminal-e1001` credentials from step 1), OTA password and
-static IP, then `esphome run reterminal-e1001.yaml` over USB. Later updates go
-over the air (see README).
-
-## 9. Troubleshooting
+## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|

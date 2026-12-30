@@ -44,7 +44,8 @@ esphome:
           } else {
             id(refresh_mode) = 0;
           }
-          if (strcmp("${sync_mode}", "espnow") != 0) {
+          // clock wakes keep the radio off, so they must not wait for MQTT below
+          if (id(is_sync_wake) && strcmp("${sync_mode}", "espnow") != 0) {
             id(use_wifi_sync) = true;
           }
           if (id(force_ota_sync)) {
@@ -725,7 +726,7 @@ script:
       # from here on this wake paints and sleeps itself; don't let run_duration
       # cut it off mid-refresh
       - deep_sleep.prevent: deep_sleep_1
-      # only a Wi-Fi sync wake (fallback or OTA hold) waits for MQTT payloads
+      # only a Wi-Fi sync wake (wifi mode, fallback or OTA hold) waits for MQTT payloads
       - if:
           condition:
             lambda: 'return id(use_wifi_sync);'

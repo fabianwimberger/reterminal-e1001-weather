@@ -40,10 +40,7 @@ sensor:
       - sensor.openweathermap_humidity              # CHANGE
       - sensor.bathroom_climate_sensor_humidity     # CHANGE
   # Indoor temperatures, one group per floor / zone. The display shows their
-  # average. Optional: add the display's own room sensor
-  # (sensor.reterminal_room_temperature, appears via MQTT discovery after the
-  # first sync) to one of the groups, so the room the display hangs in
-  # contributes to its own indoor reading.
+  # average.
   - platform: group
     name: House Upper Floor
     unique_id: reterminal_house_upper_floor
@@ -60,7 +57,6 @@ sensor:
     entities:
       - sensor.kitchen_climate_sensor_temperature   # CHANGE
       - sensor.living_room_climate_sensor_temperature  # CHANGE
-      # - sensor.reterminal_room_temperature
 
 template:
   # One sensor carrying two compact JSON payloads. The display parses them on
