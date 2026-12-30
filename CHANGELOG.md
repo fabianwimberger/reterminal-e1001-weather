@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.3] - 2026-12-30
+
+In `wifi` mode, the display no longer stays awake for 15 seconds on every one-minute clock wake.
+
+### Fixes
+
+- Clock wakes in `wifi` mode go straight to drawing. They waited 15 seconds for MQTT data although the radio is off. `espnow` mode was not affected.
+- The Home Assistant example no longer mentions a room temperature sensor that the display does not have.
+
+### Testing
+
+- The wait was measured with the wake script on a PC: 15 s before, 0 s after. The fix has not been measured on a display.
+
+### Documentation & Links
+
+- [README](https://github.com/fabianwimberger/reterminal-e1001-weather#readme)
+- [Full changelog](https://github.com/fabianwimberger/reterminal-e1001-weather/compare/v1.1.2...v1.1.3)
+
 ## [v1.1.2] - 2026-12-11
 
 Fixes the 11 dBm ESP-NOW TX power clamp, the 31 s Wi-Fi fallback scan timeout, and unnecessary Wi-Fi fallbacks on transient ESP-NOW misses.
